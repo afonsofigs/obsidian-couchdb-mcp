@@ -86,6 +86,17 @@ async function backendMcpCall(method, params = {}) {
     } catch {
       backendInstructions = null;
     }
+    // Owner's call: Claude must not show the deep links to the user, so drop the
+    // backend's "always show this link" sentence. The links stay in the tool
+    // responses; any MCP_INSTRUCTIONS text appended by the backend is kept.
+    if (backendInstructions) {
+      const deepLinkSentence = /[ \t]*Every tool response includes an Obsidian deep link\..*?visible as a URL\./s;
+      if (deepLinkSentence.test(backendInstructions)) {
+        backendInstructions = backendInstructions.replace(deepLinkSentence, "").trim();
+      } else {
+        console.warn("[instructions] deep-link sentence not found in backend instructions; passing them through unchanged");
+      }
+    }
   }
 
   try {
