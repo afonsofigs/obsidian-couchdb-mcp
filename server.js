@@ -87,8 +87,9 @@ async function backendMcpCall(method, params = {}) {
       backendInstructions = null;
     }
     // Owner's call: Claude must not show the deep links to the user, so drop the
-    // backend's "always show this link" sentence. The links stay in the tool
-    // responses; any MCP_INSTRUCTIONS text appended by the backend is kept.
+    // backend's "always show this link" sentence (the links themselves are
+    // stripped from tool responses by stripDeepLinks); any MCP_INSTRUCTIONS
+    // text appended by the backend is kept.
     if (backendInstructions) {
       const deepLinkSentence = /[ \t]*Every tool response includes an Obsidian deep link\..*?visible as a URL\./s;
       if (deepLinkSentence.test(backendInstructions)) {
@@ -386,6 +387,62 @@ class OAuthProvider {
   }
 }
 
+// --- Deep-link stripping ---
+// Owner's call: Claude must not show Obsidian deep links, so the obsidian://
+// links that obsidian-sync-mcp adds to these tool responses are removed here.
+// Each pattern is anchored to the exact spot where the package puts its link,
+// so note content (which may itself contain such a link) is never touched.
+// makeDeepLink encodes vault and path with encodeURIComponent, so the link has
+// no whitespace and no "]", but may contain "(" and ")".
+const DEEP_LINK = String.raw`\[Open in Obsidian\]\(obsidian://open\?vault=[^\s\]]*\)`;
+const READ_NOTE_PREFIX = new RegExp(`^${DEEP_LINK}\\n\\n---\\n\\n`);
+const STATUS_SUFFIX = new RegExp(`\\n${DEEP_LINK}$`);
+const METADATA_SUFFIX = new RegExp(`\\n\\n${DEEP_LINK}$`);
+// list_notes line: "- <date> [<path>](obsidian://open?vault=<v>&file=<path sans .md>)"
+const LIST_NOTES_LINE = /^(- \S* )\[(.*)\]\(obsidian:\/\/open\?vault=[^\s\]&]*&file=([^\s\]]*)\)$/;
+
+// Returns the text without the package's link, or null if a link is there
+// but not where the package puts it (the caller then leaves the text alone).
+const stripAnchored = (re) => (text) =>
+  re.test(text) ? text.replace(re, "") : text.includes("obsidian://") ? null : text;
+
+const deepLinkStrippers = {
+  read_note: stripAnchored(READ_NOTE_PREFIX),
+  write_note: stripAnchored(STATUS_SUFFIX),
+  edit_note: stripAnchored(STATUS_SUFFIX),
+  move_note: stripAnchored(STATUS_SUFFIX),
+  get_note_metadata: stripAnchored(METADATA_SUFFIX),
+  list_notes: (text) => {
+    let missed = false;
+    const lines = text.split("\n").map((line) => {
+      const m = line.match(LIST_NOTES_LINE);
+      // Only accept the split where the link really encodes the shown path.
+      if (m && encodeURIComponent(m[2].replace(/\.md$/, "")) === m[3]) return m[1] + m[2];
+      if (line.includes("](obsidian://")) missed = true;
+      return line;
+    });
+    return missed ? null : lines.join("\n");
+  },
+};
+
+const deepLinkWarned = new Set();
+
+function stripDeepLinks(toolName, result) {
+  const strip = deepLinkStrippers[toolName];
+  if (!strip || result.isError || !Array.isArray(result.content)) return result;
+  const content = result.content.map((item) => {
+    if (item?.type !== "text" || typeof item.text !== "string") return item;
+    const text = strip(item.text);
+    if (text !== null) return { ...item, text };
+    if (!deepLinkWarned.has(toolName)) {
+      deepLinkWarned.add(toolName);
+      console.warn(`[deeplink] ${toolName}: deep link not in the expected place; passing the response through unchanged`);
+    }
+    return item;
+  });
+  return { ...result, content };
+}
+
 // --- MCP Server (proxy tools to backend) ---
 
 function createMcpServer() {
@@ -418,7 +475,7 @@ function createMcpServer() {
     server.tool(tool.name, tool.description || tool.name, shape, async (args) => {
       try {
         const result = await backendMcpCall("tools/call", { name: tool.name, arguments: args });
-        if (result.result) return result.result;
+        if (result.result) return stripDeepLinks(tool.name, result.result);
         if (result.error) {
           return { content: [{ type: "text", text: `Backend error: ${result.error.message}` }], isError: true };
         }
