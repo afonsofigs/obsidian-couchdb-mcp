@@ -33,6 +33,7 @@ Claude.ai (OAuth 2.1 + Streamable HTTP)
 
 ```
 server.js          — OAuth 2.1 provider + tool proxy to backend
+mcp-instructions.md - Our connector instructions, appended to the backend's (MCP_INSTRUCTIONS_FILE)
 postinstall.js     — Patches obsidian-sync-mcp PouchDB adapter bug
 package.json       — Dependencies
 Dockerfile         — Single container (both processes)

@@ -6,6 +6,7 @@ import { mcpAuthRouter } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import express from "express";
 import { z } from "zod";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 // --- Configuration ---
 
@@ -22,11 +23,24 @@ if (!MCP_SECRET) {
 
 // --- Start obsidian-sync-mcp backend ---
 
+// Our connector instructions live in mcp-instructions.md (appended by the backend
+// after its base sentence); the manifest can override them with
+// MCP_INSTRUCTIONS or MCP_INSTRUCTIONS_FILE.
+const backendEnv = { ...process.env, PORT: String(BACKEND_PORT), HOST: "127.0.0.1" };
+if (!process.env.MCP_INSTRUCTIONS_FILE && !process.env.MCP_INSTRUCTIONS) {
+  const instructionsFile = fileURLToPath(new URL("./mcp-instructions.md", import.meta.url));
+  if (existsSync(instructionsFile)) {
+    backendEnv.MCP_INSTRUCTIONS_FILE = instructionsFile;
+  } else {
+    console.warn(`[instructions] mcp-instructions.md not found; the backend will serve only its base instructions (expected at ${instructionsFile})`);
+  }
+}
+
 // HOST pins the backend to loopback: it must only ever be reachable through our
 // OAuth proxy on :3000, never directly from other pods on the cluster network.
 const backend = spawn("node", ["backend-wrapper.js"], {
   stdio: ["ignore", "pipe", "pipe"],
-  env: { ...process.env, PORT: String(BACKEND_PORT), HOST: "127.0.0.1" },
+  env: backendEnv,
 });
 
 backend.stdout.on("data", (d) => process.stdout.write(`[backend] ${d}`));

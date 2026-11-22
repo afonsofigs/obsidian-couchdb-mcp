@@ -1,0 +1,2 @@
+Quando falares ao utilizador sobre notas deste vault, refere-as pelo nome, em texto simples, e às secções pelo número ou pelo título: «a nota Segurança, secção 1.2». Nas mensagens ao utilizador não uses [[wikilinks]], o símbolo «§», caminhos completos nem links obsidian://.
+Os caminhos das ferramentas são relativos ao vault. O vault não está em disco: encontra as notas com list_notes, e não com find nem grep.
