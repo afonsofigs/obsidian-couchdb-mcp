@@ -8,8 +8,8 @@
 // the environment; see README.md ("Export for Caderno").
 
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { zipSync } from "fflate";
 // The copy obsidian-sync-mcp resolves (hoisted), so the logger is the one the Vault uses.
@@ -26,10 +26,11 @@ const COUCHDB_USER = env.COUCHDB_USER ?? env.COUCHDB_USERNAME;
 const COUCHDB_PASSWORD = env.COUCHDB_PASSWORD;
 const COUCHDB_PASSPHRASE = env.COUCHDB_PASSPHRASE || undefined;
 const COUCHDB_OBFUSCATE_PROPERTIES = env.COUCHDB_OBFUSCATE_PROPERTIES === "true";
-const today = new Date().toISOString().slice(0, 10);
-const EXPORT_NAME = env.EXPORT_NAME || `obsidian-vault-${today}`;
+// Default name: obsidian-vault-<UTC time of the first CouchDB request>, set after the read.
+let EXPORT_NAME = env.EXPORT_NAME || undefined;
 const EXPORT_DIR = env.EXPORT_DIR || join(process.cwd(), "caderno-export");
 const GUARD_LOG = env.GUARD_LOG || undefined;
+const PREVIOUS_MANIFEST = env.PREVIOUS_MANIFEST || undefined;
 
 for (const [name, value] of Object.entries({ COUCHDB_URL, COUCHDB_USER, COUCHDB_PASSWORD })) {
   if (!value) {
@@ -37,8 +38,14 @@ for (const [name, value] of Object.entries({ COUCHDB_URL, COUCHDB_USER, COUCHDB_
     process.exit(1);
   }
 }
-if (EXPORT_NAME.startsWith(".") || EXPORT_NAME.includes("/") || EXPORT_NAME === "__MACOSX") {
+if (EXPORT_NAME !== undefined && (EXPORT_NAME.startsWith(".") || EXPORT_NAME.includes("/") || EXPORT_NAME === "__MACOSX")) {
   console.error("EXPORT_NAME must be a plain folder name that does not start with '.'");
+  process.exit(1);
+}
+// Loaded before the read, so a bad path stops the run before it touches CouchDB.
+const previous = PREVIOUS_MANIFEST ? JSON.parse(readFileSync(PREVIOUS_MANIFEST, "utf8")) : undefined;
+if (previous && (!Array.isArray(previous.notes) || !Array.isArray(previous.leftOut))) {
+  console.error("PREVIOUS_MANIFEST has no notes or leftOut list");
   process.exit(1);
 }
 
@@ -222,9 +229,11 @@ for (const doc of docs) {
   }
   const path = await realPath(doc);
   const deleted = !!(doc.deleted || doc._deleted);
+  // Size and mtime from the metadata (no chunk reads), so a later run can see changes.
+  const meta = { size: doc.size ?? null, mtime: doc.mtime ?? null };
   const prefix = ["i:", "ix:", "ps:"].find((p) => id.startsWith(p) || path.startsWith(p));
   if (prefix) {
-    hiddenSync.push({ path: path.startsWith(prefix) ? path.slice(prefix.length) : path, id: prefix, deleted });
+    hiddenSync.push({ path: path.startsWith(prefix) ? path.slice(prefix.length) : path, id: prefix, deleted, ...meta });
     continue;
   }
   if (deleted) {
@@ -232,8 +241,8 @@ for (const doc of docs) {
     continue;
   }
   if (!doc.type || doc.type === "notes") legacyEntries++;
-  if (hasHiddenSegment(path)) leftOut.push({ path, kind: "hidden (a name starts with '.')" });
-  else if (!path.endsWith(".md")) leftOut.push({ path, kind: extensionKind(path) });
+  if (hasHiddenSegment(path)) leftOut.push({ path, kind: "hidden (a name starts with '.')", ...meta });
+  else if (!path.endsWith(".md")) leftOut.push({ path, kind: extensionKind(path), ...meta });
   else notes.push({ doc, path });
 }
 notes.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
@@ -327,15 +336,23 @@ const parts = [];
   if (current.notes.length > 0 || parts.length === 0) parts.push(current);
 }
 
-mkdirSync(EXPORT_DIR, { recursive: true });
-for (const f of readdirSync(EXPORT_DIR)) {
-  if (f === `${EXPORT_NAME}.zip` || (f.startsWith(`${EXPORT_NAME}-part`) && f.endsWith(".zip"))) {
-    rmSync(join(EXPORT_DIR, f));
-  }
-}
-const zipTime = new Date();
+// 2026-11-30T19:15:02.123Z -> 20261130T191502Z (no ":" so the name is valid on every OS).
+EXPORT_NAME ??= `obsidian-vault-${guard.stats.firstRequestAt.replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")}`;
 for (const [i, part] of parts.entries()) {
   part.file = parts.length === 1 ? `${EXPORT_NAME}.zip` : `${EXPORT_NAME}-part${i + 1}-of-${parts.length}.zip`;
+}
+const reportFile = join(EXPORT_DIR, `${EXPORT_NAME}-report.md`);
+const manifestFile = join(EXPORT_DIR, `${EXPORT_NAME}-manifest.json`);
+const existing = [...parts.map((p) => join(EXPORT_DIR, p.file)), reportFile, manifestFile].filter((f) => existsSync(f));
+if (existing.length > 0) {
+  console.error(`[export] refusing to overwrite: ${existing.join(", ")}`);
+  await guard.close();
+  process.exit(1);
+}
+
+mkdirSync(EXPORT_DIR, { recursive: true });
+const zipTime = new Date();
+for (const part of parts) {
   const files = {};
   for (const n of part.notes) {
     files[`${EXPORT_NAME}/${n.path}`] = [new Uint8Array(n.bytes.buffer, n.bytes.byteOffset, n.bytes.length), { mtime: zipTime }];
@@ -349,11 +366,61 @@ for (const [i, part] of parts.entries()) {
 }
 
 await guard.close();
+const read = {
+  startedAt: guard.stats.firstRequestAt,
+  endedAt: guard.stats.lastRequestAt,
+  lastResponseAt: guard.stats.lastResponseAt,
+};
+console.log(`[export] CouchDB read: first request ${read.startedAt}, last request ${read.endedAt}`);
+
+// --- Changes since a previous export (PREVIOUS_MANIFEST) ---
+
+const leftOutAll = [...leftOut, ...hiddenSync.filter((h) => !h.deleted).map((h) => ({ path: h.path, kind: `LiveSync hidden-file sync (${h.id})`, size: h.size, mtime: h.mtime }))];
+let changes;
+if (previous) {
+  const byPath = (list) => new Map(list.map((x) => [x.path, x]));
+  const prevNotes = byPath(previous.notes);
+  const curNotes = byPath(exported);
+  const removedNotes = previous.notes.filter((n) => !curNotes.has(n.path));
+  const removedByHash = new Map(removedNotes.map((n) => [n.sha256, n.path]));
+  const prevLeft = byPath(previous.leftOut);
+  const curLeft = byPath(leftOutAll);
+  const prevLeftHasMeta = previous.leftOut.length > 0 && previous.leftOut.every((f) => "size" in f && "mtime" in f);
+  changes = {
+    file: basename(PREVIOUS_MANIFEST),
+    generatedAt: previous.generatedAt ?? null,
+    readStartedAt: previous.read?.startedAt ?? null,
+    notes: {
+      changed: exported
+        .filter((n) => prevNotes.has(n.path) && prevNotes.get(n.path).sha256 !== n.sha256)
+        .map((n) => ({ path: n.path, bytesBefore: prevNotes.get(n.path).bytes, bytesAfter: n.bytes.length })),
+      added: exported
+        .filter((n) => !prevNotes.has(n.path))
+        .map((n) => ({ path: n.path, bytes: n.bytes.length, sameBytesAs: removedByHash.get(n.sha256) ?? null })),
+      removed: removedNotes.map((n) => ({ path: n.path, bytes: n.bytes })),
+    },
+    leftOut: {
+      comparable: prevLeftHasMeta ? "path, kind, size and mtime" : "path and kind only",
+      added: leftOutAll.filter((f) => !prevLeft.has(f.path)).map((f) => f.path),
+      removed: previous.leftOut.filter((f) => !curLeft.has(f.path)).map((f) => f.path),
+      changed: leftOutAll
+        .filter((f) => {
+          const p = prevLeft.get(f.path);
+          if (!p) return false;
+          return p.kind !== f.kind || (prevLeftHasMeta && (p.size !== f.size || p.mtime !== f.mtime));
+        })
+        .map((f) => f.path),
+    },
+  };
+  const c = changes.notes;
+  console.log(`[export] since ${changes.file}: ${c.changed.length} notes changed, ${c.added.length} added, ${c.removed.length} removed; left out: ${changes.leftOut.added.length} added, ${changes.leftOut.removed.length} removed, ${changes.leftOut.changed.length} changed`);
+}
 
 // --- Manifest and report ---
 
 const manifest = {
   generatedAt: zipTime.toISOString(),
+  read,
   database: COUCHDB_DATABASE,
   wrapper: EXPORT_NAME,
   parts: parts.map((p) => ({ file: p.file, notes: p.notes.length, unpackedBytes: p.bytes, zipBytes: p.zipBytes, sha256: p.sha256 })),
@@ -365,11 +432,12 @@ const manifest = {
     conflicts: n.conflicts,
     caderno: { path: n.cadernoPath ?? null, refused: n.refused ?? null, oversized: n.oversized, skill: n.skill, playbook: n.playbook },
   })),
-  leftOut: [...leftOut, ...hiddenSync.filter((h) => !h.deleted).map((h) => ({ path: h.path, kind: `LiveSync hidden-file sync (${h.id})` }))],
+  leftOut: leftOutAll,
   readFailures,
   guard: { allowed: guard.stats.allowed, rejected: guard.stats.rejected, rejectedRequests: guard.stats.rejectedRequests, allowedByKind: guard.stats.allowedByKind },
+  ...(changes ? { changesSincePrevious: changes } : {}),
 };
-writeFileSync(join(EXPORT_DIR, `${EXPORT_NAME}-manifest.json`), JSON.stringify(manifest, null, 2));
+writeFileSync(manifestFile, JSON.stringify(manifest, null, 2));
 
 const list = (items, fmt) => (items.length === 0 ? "None.\n" : items.map((x) => `- ${fmt(x)}`).join("\n") + "\n");
 const section = (title, body) => `## ${title}\n\n${body}\n`;
@@ -384,6 +452,18 @@ for (const f of manifest.leftOut) leftOutByKind[f.kind] = (leftOutByKind[f.kind]
 
 let report = `# Obsidian vault export for Caderno\n\n`;
 report += `Generated ${zipTime.toISOString()} from CouchDB database ${code(COUCHDB_DATABASE)} (${dbInfo.doc_count} documents) through obsidian-sync-mcp's Vault (livesync-commonlib), behind a read-only guard.\n\n`;
+report += section(
+  "CouchDB read",
+  "Times in UTC, recorded by the read-only guard from the requests themselves. The export holds the vault as it was during this window.\n\n" +
+    [
+      `| | |`,
+      `| --- | --- |`,
+      `| Start (first request) | ${read.startedAt} |`,
+      `| End (last request) | ${read.endedAt} |`,
+      `| Last response finished | ${read.lastResponseAt} |`,
+    ].join("\n") +
+    "\n",
+);
 report += section(
   "Summary",
   [
@@ -402,8 +482,35 @@ report += section(
     `| Notes that could not be read | ${readFailures.length} |`,
     `| Guard: requests allowed / rejected | ${guard.stats.allowed} / ${guard.stats.rejected} |`,
     `| Library errors caught | ${libraryErrors} |`,
+    ...(changes
+      ? [`| Notes since ${code(changes.file)} | ${changes.notes.changed.length} changed, ${changes.notes.added.length} added, ${changes.notes.removed.length} removed |`]
+      : []),
   ].join("\n") + "\n",
 );
+if (changes) {
+  const c = changes.notes;
+  const lo = changes.leftOut;
+  report += section(
+    "Changes since the previous export",
+    `Compared with ${code(changes.file)} (generated ${changes.generatedAt ?? "at an unknown time"}${changes.readStartedAt ? `, read started ${changes.readStartedAt}` : ""}). A note is changed when its path is the same and its SHA-256 differs. A note that moved shows as removed at the old path and added at the new one.\n\n` +
+      `Notes changed (${c.changed.length}):\n\n` +
+      list(c.changed, (n) => `${code(n.path)}: ${n.bytesBefore} -> ${n.bytesAfter} bytes`) +
+      `\nNotes added (${c.added.length}):\n\n` +
+      list(c.added, (n) => `${code(n.path)}: ${n.bytes} bytes${n.sameBytesAs ? `, same bytes as removed ${code(n.sameBytesAs)}` : ""}`) +
+      `\nNotes removed (${c.removed.length}):\n\n` +
+      list(c.removed, (n) => `${code(n.path)}: ${n.bytes} bytes before`) +
+      `\nFiles left out: compared by ${lo.comparable}.` +
+      (lo.comparable === "path and kind only"
+        ? " The previous manifest holds no size, mtime or hash for left-out files, so a change to the content of a left-out file at the same path is not detected.\n\n"
+        : " Content changes that keep the size and mtime are not detected (left-out files are not read).\n\n") +
+      `Added (${lo.added.length}):\n\n` +
+      list(lo.added, code) +
+      `\nRemoved (${lo.removed.length}):\n\n` +
+      list(lo.removed, code) +
+      `\nChanged (${lo.changed.length}):\n\n` +
+      list(lo.changed, code),
+  );
+}
 report += section(
   "Zip files",
   `Each zip holds one top folder, ${code(EXPORT_NAME)}, which the import drops. Import the parts one after the other; no note is in two parts.\n\n` +
@@ -512,7 +619,6 @@ report += section(
   "Caderno rules applied",
   "From Caderno's code: at most 5000 files and 50 MB (52,428,800 bytes) unpacked per zip, or the whole import stops before writing; a note above 256 KB (262,144 bytes) is skipped and named; files whose path has a name starting with `.` are left out; a note path cannot have an empty name, `.` or `..`, control characters, `[ ] | # ^`, a first name starting with `@`, or more than 512 characters with `.md`; names are trimmed. The import also follows the account's note limit and storage cap, stopping at the first note that does not fit.\n",
 );
-const reportFile = join(EXPORT_DIR, `${EXPORT_NAME}-report.md`);
 writeFileSync(reportFile, report);
 console.log(`[export] report: ${reportFile}`);
 console.log(

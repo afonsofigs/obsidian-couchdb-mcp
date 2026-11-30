@@ -105,7 +105,7 @@ COUCHDB_USER=... COUCHDB_PASSWORD=... \
 EXPORT_DIR=~/exports/caderno-import node scripts/export-caderno.js
 ```
 
-Optional: `COUCHDB_PASSPHRASE` and `COUCHDB_OBFUSCATE_PROPERTIES` (as for the server), `EXPORT_NAME` (wrapper folder and file prefix, default `obsidian-vault-<date>`), `GUARD_LOG` (file that logs rejected requests). Exit code 2 means a note could not be read or the guard rejected a request.
+Optional: `COUCHDB_PASSPHRASE` and `COUCHDB_OBFUSCATE_PROPERTIES` (as for the server), `EXPORT_NAME` (wrapper folder and file prefix, default `obsidian-vault-<UTC time of the first CouchDB request>`, such as `obsidian-vault-20261130T191502Z`), `PREVIOUS_MANIFEST` (manifest of an earlier export: the report then lists the notes changed, added and removed since it, and the changes in the files left out), `GUARD_LOG` (file that logs rejected requests). The report and manifest give the start and end of the CouchDB read (first and last request through the guard). The script never overwrites: if a zip, report or manifest with the same name exists, it stops before writing. Exit code 2 means a note could not be read or the guard rejected a request.
 
 ## Credits
 

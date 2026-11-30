@@ -25,13 +25,29 @@ export function isReadRequest(method, pathname) {
  */
 export async function startReadGuard({ upstream, port = 0, logFile } = {}) {
   const target = new URL(upstream);
-  const stats = { allowed: 0, rejected: 0, allowedByKind: {}, rejectedRequests: [] };
+  // firstRequestAt / lastRequestAt: arrival of the first and last request (allowed or
+  // rejected); lastResponseAt: when the last response finished. ISO 8601 UTC.
+  const stats = {
+    allowed: 0,
+    rejected: 0,
+    allowedByKind: {},
+    rejectedRequests: [],
+    firstRequestAt: null,
+    lastRequestAt: null,
+    lastResponseAt: null,
+  };
 
   const log = (line) => {
     if (logFile) appendFileSync(logFile, `${new Date().toISOString()} ${line}\n`);
   };
 
   const server = http.createServer((req, res) => {
+    const arrivedAt = new Date().toISOString();
+    stats.firstRequestAt ??= arrivedAt;
+    stats.lastRequestAt = arrivedAt;
+    res.on("close", () => {
+      stats.lastResponseAt = new Date().toISOString();
+    });
     const url = new URL(req.url, "http://guard");
     if (!isReadRequest(req.method, url.pathname)) {
       stats.rejected++;
