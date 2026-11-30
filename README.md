@@ -93,6 +93,20 @@ Claude.ai / Scheduled Tasks
   Obsidian Desktop/Mobile
 ```
 
+## Export for Caderno
+
+`scripts/export-caderno.js` writes every live `.md` note of the vault to zip files that [Caderno](https://github.com/Boathouse-Group/caderno)'s import accepts (one wrapper folder, split at 5000 files or 50 MB), with a Markdown report (files left out, notes over 256 KB, paths Caderno refuses or changes, LiveSync conflicts, case collisions) and a JSON manifest of SHA-256 hashes. It reads through obsidian-sync-mcp's Vault, behind a local read-only guard (`scripts/couchdb-read-guard.js`) that refuses and counts every request that is not a read.
+
+```bash
+npm install
+kubectl -n obsidian-ns port-forward svc/couchdb 15984:5984 &
+COUCHDB_URL=http://127.0.0.1:15984 COUCHDB_DATABASE=obsidian_vault \
+COUCHDB_USER=... COUCHDB_PASSWORD=... \
+EXPORT_DIR=~/exports/caderno-import node scripts/export-caderno.js
+```
+
+Optional: `COUCHDB_PASSPHRASE` and `COUCHDB_OBFUSCATE_PROPERTIES` (as for the server), `EXPORT_NAME` (wrapper folder and file prefix, default `obsidian-vault-<date>`), `GUARD_LOG` (file that logs rejected requests). Exit code 2 means a note could not be read or the guard rejected a request.
+
 ## Credits
 
 - [obsidian-sync-mcp](https://github.com/es617/obsidian-sync-mcp) — Vault backend and LiveSync integration

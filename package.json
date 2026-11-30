@@ -22,6 +22,9 @@
     "obsidian-sync-mcp": "0.6.5",
     "zod": "^3.24.0"
   },
+  "devDependencies": {
+    "fflate": "^0.8.2"
+  },
   "overrides": {
     "qs": "6.16.0",
     "axios": "1.20.0",
